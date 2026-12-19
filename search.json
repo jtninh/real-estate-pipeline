@@ -1,0 +1,8 @@
+{
+  "Criteria": [
+    {"name": "ZipFive", "value": [97202]},
+    {"name": "PropertyType", "value": [{"name": "PType", "value": ["SFR"]}]}
+  ],
+  "limit": 5,
+  "start": 0
+}

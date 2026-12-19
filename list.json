@@ -1,0 +1,7 @@
+{
+  "Criteria": [
+    {"name": "InList", "value": [0]}
+  ],
+  "limit": 5,
+  "start": 0
+}
