@@ -4,6 +4,7 @@ import json
 import httpx
 import pytest
 
+import pipeline
 import radar
 
 
@@ -37,8 +38,12 @@ def requests(monkeypatch):
     return seen
 
 
+def run_radar(args):
+    return pipeline.main(["radar", *args])
+
+
 def test_summary(requests, capsys):
-    assert radar.main(["summary", "search.json"]) == 0
+    assert run_radar(["summary", "search.json"]) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["totalResultCount"] == 30
     assert "results" not in summary
@@ -51,7 +56,7 @@ def test_export(requests, tmp_path, paid):
     args = ["export", "search.json", "--output", str(path)]
     if paid:
         args.extend(["--details", "--auto"])
-    assert radar.main(args) == 0
+    assert run_radar(args) == 0
     params = requests[0].url.params
     assert params["Limit"] == "5" and params["Start"] == "0"
     assert params["Purchase"] == str(int(paid))
@@ -67,7 +72,7 @@ def test_export(requests, tmp_path, paid):
         assert json.loads(raw.read_text())["results"][0]["APN"] == "001-025-09"
         assert json.loads(raw.read_text())["results"][0]["Address"] == "=example"
         rebuilt = tmp_path / "rebuilt.csv"
-        assert radar.main(["rebuild", str(raw), "--output", str(rebuilt)]) == 0
+        assert run_radar(["rebuild", str(raw), "--output", str(rebuilt)]) == 0
         assert path.read_bytes() == rebuilt.read_bytes()
         assert list(row)[:3] == ["RadarID", "APN", "FIPS"]
         assert row["APN"] == "00102509" and row["FIPS"] == "06001"
@@ -79,14 +84,14 @@ def test_export(requests, tmp_path, paid):
         assert row["City"] == "Salem" and row["RadarID"] == "AB123"
         assert row["AVM"] == "" and row["Beds"] == "3.0"
         assert list(row) == list(radar.PropertyPreview.model_fields)
-    assert radar.main(args) == 1
+    assert run_radar(args) == 1
     assert len(requests) == (1 if paid else 2)
 
 
 def test_invalid_limit(requests, tmp_path):
     path = tmp_path / "invalid.json"
     path.write_text('{"Criteria":[{"name":"Pool","value":[1]}],"limit":101}')
-    assert radar.main(["summary", str(path)]) == 1
+    assert run_radar(["summary", str(path)]) == 1
     assert not requests
 
 
@@ -96,7 +101,7 @@ def test_auth_failure(requests, tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(httpx.Client, "send", denied)
     output = tmp_path / "failed.csv"
-    assert radar.main(["export", "search.json", "--output", str(output)]) == 1
+    assert run_radar(["export", "search.json", "--output", str(output)]) == 1
     message = capsys.readouterr().err
     assert "401" in message and "fake-secret" not in message
     assert not output.exists()
@@ -111,7 +116,7 @@ def test_lists(requests, monkeypatch, capsys):
         ]})
 
     monkeypatch.setattr(httpx.Client, "send", lists)
-    assert radar.main(["lists"]) == 0
+    assert run_radar(["lists"]) == 0
     assert json.loads(capsys.readouterr().out)["results"][0]["ListID"] == 123
 
 
@@ -119,11 +124,11 @@ def test_saved_list(requests, tmp_path):
     path = tmp_path / "list.json"
     criteria = [{"name": "InList", "value": [0]}]
     path.write_text(json.dumps({"Criteria": criteria}))
-    assert radar.main(["summary", str(path)]) == 1
+    assert run_radar(["summary", str(path)]) == 1
     assert not requests
     criteria[0]["value"] = [123]
     path.write_text(json.dumps({"Criteria": criteria}))
-    assert radar.main(["summary", str(path)]) == 0
+    assert run_radar(["summary", str(path)]) == 0
     assert json.loads(requests[0].content) == {"Criteria": criteria}
     assert requests[0].url.params["Purchase"] == "0"
 
@@ -132,15 +137,15 @@ def test_saved_list(requests, tmp_path):
 def test_json_format(terminal, monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(radar.sys.stdout, "isatty", lambda: terminal)
     monkeypatch.setattr(radar.sys.stderr, "isatty", lambda: terminal)
-    assert radar.main(["validate", "search.json"]) == 0
-    assert radar.main(["validate", str(tmp_path / "missing.json")]) == 1
+    assert run_radar(["validate", "search.json"]) == 0
+    assert run_radar(["validate", str(tmp_path / "missing.json")]) == 1
     captured = capsys.readouterr()
     for message in (captured.out, captured.err):
         assert message == json.dumps(json.loads(message), indent=2 if terminal else None) + "\n"
 
 
 def test_summary_numeric_list_id(requests):
-    assert radar.main(["summary", "123456"]) == 0
+    assert run_radar(["summary", "123456"]) == 0
     request, = requests
     assert json.loads(request.content) == {"Criteria": [{"name": "InList", "value": [123456]}]}
     assert request.url.params["Purchase"] == "0"
@@ -148,7 +153,7 @@ def test_summary_numeric_list_id(requests):
 
 
 def test_preview_placeholder(requests):
-    assert radar.main(["summary", "0"]) == 1
+    assert run_radar(["summary", "0"]) == 1
     assert not requests
 
 
@@ -175,7 +180,7 @@ def test_preview_list_properties(monkeypatch, capsys, count):
 
     monkeypatch.setenv("PROPERTYRADAR_API_TOKEN", "fake-secret")
     monkeypatch.setattr(httpx.Client, "send", send)
-    assert radar.main(["preview", "123"]) == 0
+    assert run_radar(["preview", "123"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["resultCount"] == count
     assert result["results"] == [{"RadarID": i, "Beds": 3, "City": "Salem"} for i in ids]
@@ -185,7 +190,7 @@ def test_preview_list_properties(monkeypatch, capsys, count):
 @pytest.mark.parametrize("paid", [False, True])
 def test_export_radar_id(requests, tmp_path, paid, capsys):
     args = ["export", "AB123", "--output", str(tmp_path / "out.csv")]
-    assert radar.main(args + (["--details", "--auto"] if paid else [])) == 0
+    assert run_radar(args + (["--details", "--auto"] if paid else [])) == 0
     request, = requests
     summary = json.loads(capsys.readouterr().out)
     assert summary["rows"] == 1 and "resultCount" not in summary
@@ -204,7 +209,7 @@ def test_details_confirmation(requests, tmp_path, monkeypatch, capsys, answer):
     monkeypatch.setattr(stdin, "isatty", lambda: True)
     monkeypatch.setattr(radar.sys, "stdin", stdin)
     path = tmp_path / "details.csv"
-    code = radar.main(["export", "AB123", "--details", "--output", str(path)])
+    code = run_radar(["export", "AB123", "--details", "--output", str(path)])
     confirmed = answer.strip().lower() in {"y", "yes"}
     assert code == (0 if confirmed else 1)
     assert path.exists() == confirmed
@@ -217,7 +222,7 @@ def test_details_confirmation(requests, tmp_path, monkeypatch, capsys, answer):
 
 def test_auto_requires_details(requests, tmp_path):
     with pytest.raises(SystemExit) as exc:
-        radar.main(["export", "AB123", "--auto", "--output", str(tmp_path / "out.csv")])
+        run_radar(["export", "AB123", "--auto", "--output", str(tmp_path / "out.csv")])
     assert exc.value.code == 2
     assert not requests
 
@@ -225,13 +230,13 @@ def test_auto_requires_details(requests, tmp_path):
 def test_details_noninteractive(requests, tmp_path, monkeypatch):
     monkeypatch.setattr(radar.sys.stdin, "isatty", lambda: False)
     output = tmp_path / "out.csv"
-    assert radar.main(["export", "AB123", "--details", "--output", str(output)]) == 1
+    assert run_radar(["export", "AB123", "--details", "--output", str(output)]) == 1
     assert not requests and not output.exists()
 
 
 @pytest.mark.parametrize("source,flags", [("123", []), ("AB123", ["--all"]), ("0", ["--all"])])
 def test_require_explicit_list_scope(requests, tmp_path, source, flags):
-    assert radar.main(["export", source, "--output", str(tmp_path / "out.csv"), *flags]) == 1
+    assert run_radar(["export", source, "--output", str(tmp_path / "out.csv"), *flags]) == 1
     assert not requests
 
 
@@ -285,7 +290,7 @@ def test_all_pages(requests, monkeypatch, tmp_path, capsys, scenario):
     args = ["export", "123", "--all", "--output", str(output)]
     if scenario not in ("free", "empty"):
         args.append("--details")
-    code = radar.main(args)
+    code = run_radar(args)
     assert offsets == ([0, 100] if ids else [0])
     assert code == int(scenario in ("partial", "rejected", "duplicate", "cancel"))
     assert paid_batches == ([ids[:100], ids[100:]] if scenario in ("paid", "partial", "rejected") else [])
@@ -311,7 +316,7 @@ def test_reserved_archive_blocks_charge(requests, tmp_path):
     path = tmp_path / "out.csv"
     raw = path.with_suffix(".raw.jsonl")
     raw.write_text("existing")
-    assert radar.main(["export", "AB123", "--details", "--auto", "--output", str(path)]) == 1
+    assert run_radar(["export", "AB123", "--details", "--auto", "--output", str(path)]) == 1
     assert not requests and not path.exists() and raw.read_text() == "existing"
 
 
@@ -320,7 +325,7 @@ def test_rebuild_without_credentials(requests, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     raw = tmp_path / "saved.raw.jsonl"
     raw.write_text(json.dumps({"results": [{"RadarID": "A", "APN": "001", "New": "=abc"}]}))
-    assert radar.main(["rebuild", str(raw), "--output", "new.csv"]) == 0
+    assert run_radar(["rebuild", str(raw), "--output", "new.csv"]) == 0
     with open("new.csv") as stream:
         row, = csv.DictReader(stream)
     assert not requests and row["APN"] == "001" and row["New"] == "'=abc"
@@ -330,7 +335,7 @@ def test_invalid_archive(requests, tmp_path):
     archive = tmp_path / "bad.raw.jsonl"
     archive.write_text('{"results":[null]}')
     path = tmp_path / "bad.csv"
-    assert radar.main(["rebuild", str(archive), "--output", str(path)]) == 1
+    assert run_radar(["rebuild", str(archive), "--output", str(path)]) == 1
     assert not path.exists() and not requests
 
 
@@ -349,7 +354,7 @@ def test_sheets_default(requests, monkeypatch, tmp_path, paid):
 
     monkeypatch.setattr(sheets, "send_rows", send)
     flags = ["--details", "--auto"] if paid else []
-    assert radar.main(["sheets", "AB123", "--tab", "Test", *flags]) == 0
+    assert run_radar(["sheets", "AB123", "--tab", "Test", *flags]) == 0
     (headers, rows, opts), = calls
     assert opts["apply"] and opts["tab"] == "Test"
     record = dict(zip(headers, rows["AB123"]))
@@ -370,7 +375,7 @@ def test_sheets_via_file(requests, monkeypatch, tmp_path, paid):
     monkeypatch.setattr(sheets, "send_rows", Mock())
     path = tmp_path / "export.csv"
     flags = ["--details", "--auto"] if paid else []
-    assert radar.main(["sheets", "AB123", "--output-file", str(path), *flags]) == 0
+    assert run_radar(["sheets", "AB123", "--output-file", str(path), *flags]) == 0
     upload.assert_called_once()
     assert upload.call_args.args == (path, True, None)
     assert path.exists() and path.with_suffix(".raw.jsonl").exists() == paid
@@ -383,7 +388,7 @@ def test_sheets_dry_run(requests, tmp_path, monkeypatch, capsys, paid):
     send = Mock(return_value={"dryRun": True, "wouldInsert": 1})
     monkeypatch.setattr(sheets, "send_rows", send)
     flags = ["--details", "--auto"] if paid else []
-    assert radar.main(["sheets", "AB123", "--dry-run", "--output-file",
+    assert run_radar(["sheets", "AB123", "--dry-run", "--output-file",
                        str(tmp_path / "out.csv"), *flags]) == 0
     assert all(r.url.params["Purchase"] == "0" for r in requests)
     assert not list(tmp_path.iterdir())
@@ -397,7 +402,7 @@ def test_sheets_dry_run(requests, tmp_path, monkeypatch, capsys, paid):
 @pytest.mark.parametrize("flag", ["--apply", "--check"])
 def test_old_flags_rejected_before_sync(requests, flag):
     with pytest.raises(SystemExit):
-        radar.main(["sheets", "AB123", flag])
+        run_radar(["sheets", "AB123", flag])
     assert not requests
 
 
@@ -405,7 +410,7 @@ def test_sheets_preflight_failure(requests, monkeypatch):
     import sheets
     from unittest.mock import Mock
     monkeypatch.setattr(sheets, "send_rows", Mock(side_effect=ValueError("No permission")))
-    assert radar.main(["sheets", "AB123", "--details", "--auto"]) == 1
+    assert run_radar(["sheets", "AB123", "--details", "--auto"]) == 1
     assert [req.url.params["Purchase"] for req in requests] == ["0"]
 
 
@@ -414,7 +419,7 @@ def test_failed_sync_keeps_csv_for_retry(requests, monkeypatch, tmp_path, capsys
     from unittest.mock import Mock
     monkeypatch.setattr(sheets, "export_sheet", Mock(side_effect=ValueError("offline")))
     path = tmp_path / "retry.csv"
-    assert radar.main(["sheets", "AB123", "--output-file", str(path)]) == 1
+    assert run_radar(["sheets", "AB123", "--output-file", str(path)]) == 1
     assert json.loads(capsys.readouterr().err)["savedCsv"] == str(path)
     assert path.exists()
 
@@ -425,7 +430,7 @@ def test_csv_headers_and_values_are_safe(tmp_path):
     archive.write_text(json.dumps({"results": [
         {"RadarID": "P1", "=name": "\ufeff\t+foo", "Address": "＠name"}
     ]}))
-    assert radar.main(["rebuild", str(archive), "--output", str(output)]) == 0
+    assert run_radar(["rebuild", str(archive), "--output", str(output)]) == 0
     with output.open() as stream:
         record, = csv.DictReader(stream)
     assert record["'=name"].startswith("'")
@@ -437,19 +442,19 @@ def test_preview_rejects_malformed_reply(requests, monkeypatch, tmp_path, capsys
         return httpx.Response(200, request=request, json={"results": [None]})
     monkeypatch.setattr(httpx.Client, "send", malformed)
     path = tmp_path / "preview.csv"
-    assert radar.main(["export", "P1", "--output", str(path)]) == 1
+    assert run_radar(["export", "P1", "--output", str(path)]) == 1
     assert not path.exists()
     assert "expected preview" in capsys.readouterr().err
 
 
 def test_wrong_property_stops_before_purchase(requests):
-    assert radar.main(["sheets", "DIFFERENT", "--details", "--auto"]) == 1
+    assert run_radar(["sheets", "DIFFERENT", "--details", "--auto"]) == 1
     assert [req.url.params["Purchase"] for req in requests] == ["0"]
 
 
 def test_rejected_first_purchase_only_keeps_raw(requests, tmp_path, capsys):
     output = tmp_path / "wrong.csv"
-    assert radar.main(["export", "OTHER", "--details", "--auto", "--output", str(output)]) == 1
+    assert run_radar(["export", "OTHER", "--details", "--auto", "--output", str(output)]) == 1
     error = json.loads(capsys.readouterr().err)
     assert not output.exists() and "partialOutput" not in error
     assert error["rawOutput"] == str(output.with_suffix(".raw.jsonl"))
@@ -472,7 +477,7 @@ def test_paid_upload_failure(requests, monkeypatch, tmp_path, capsys, save):
 
     monkeypatch.setattr(sheets, "send_rows", send)
     flags = ["--output-file", "retry.csv"] if save else []
-    assert radar.main(["sheets", "AB123", "--details", "--auto", *flags]) == 1
+    assert run_radar(["sheets", "AB123", "--details", "--auto", *flags]) == 1
     error = json.loads(capsys.readouterr().err)
     assert error["error"] == "offline"
     assert uploads[0]["Address"] == "=example"
@@ -486,7 +491,7 @@ def test_paid_upload_failure(requests, monkeypatch, tmp_path, capsys, save):
         assert (tmp_path / error[key]).stat().st_mode & 0o777 == 0o600
     assert "'=example" in (tmp_path / error["savedCsv"]).read_text()
     assert (tmp_path / error["rawOutput"]).exists()
-    assert radar.main(["sheets", error["savedCsv"]]) == 0
+    assert pipeline.main(["sheets", "upload", error["savedCsv"]]) == 0
     assert uploads[0] == uploads[1]
     assert [r.url.params["Purchase"] for r in requests] == ["0", "1"]
 
@@ -495,3 +500,30 @@ def test_paid_upload_failure(requests, monkeypatch, tmp_path, capsys, save):
 def test_csv_roundtrip(value):
     from parcel import unescape_csv
     assert unescape_csv(radar.csv_cell(value)) == value
+
+
+def test_interrupted_export_closes_files_before_cleanup(requests, tmp_path, monkeypatch, capsys):
+    streams = {}
+    create = radar.private_output
+    unlink = radar.Path.unlink
+
+    def track(path):
+        streams[path] = create(path)
+        return streams[path]
+
+    def check_closed(path, **kwargs):
+        if path in streams:
+            assert streams[path].closed
+        return unlink(path, **kwargs)
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(radar, "private_output", track)
+    monkeypatch.setattr(radar.Path, "unlink", check_closed)
+    monkeypatch.setattr(httpx.Client, "send", interrupt)
+    path = tmp_path / "out.csv"
+    assert run_radar(["export", "AB123", "--output", str(path), "--details", "--auto"]) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert "Interrupted" in error["error"] and "rawOutput" not in error
+    assert len(streams) == 2 and not any(p.exists() for p in streams)

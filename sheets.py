@@ -44,8 +44,11 @@ def save_private(path: Path, text: str):
 
 @contextmanager
 def sync_lock():
-    """Prevent concurrent CLI runs on this Mac from planning overlapping writes."""
-    import fcntl
+    """Prevent concurrent local CLI runs from planning overlapping writes."""
+    try:
+        import fcntl
+    except ImportError:
+        raise ValueError("Sheets writes require file locking. On Windows, run the pipeline in WSL.") from None
 
     TOKEN_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (TOKEN_PATH.parent / "sync.lock").open("a") as lock:
@@ -121,7 +124,7 @@ def validate_rows(headers, records):
     rows = {}
     apn = headers.index("APN") if "APN" in headers else None
     for number, row in enumerate(records, 2):
-        if len(row) != len(headers) or not row[0] or row[0] in rows:
+        if len(row) != len(headers) or not row[0].strip() or row[0] in rows:
             raise ValueError(f"Invalid row or duplicate RadarID at row {number}.")
         if any(len(cell.encode("utf-16-le")) > 100000 for cell in row):
             raise ValueError(f"Cell exceeds the Sheets limit at row {number}.")
@@ -141,7 +144,7 @@ def column(number):
     return result
 
 
-def sync(call, title, headers, rows, *, check=False):
+def sync(call, title, headers, rows, *, check=False, update_only=False):
     """Use stable cell ranges so a repeated run updates existing IDs in place."""
     sheets = call("GET", "", params={"fields": "sheets(properties(sheetId,title,gridProperties))"})
     props = next((s["properties"] for s in sheets["sheets"] if s["properties"]["title"] == title), None)
@@ -159,15 +162,20 @@ def sync(call, title, headers, rows, *, check=False):
         if (old or ids) and (not old or old[0] != "RadarID" or len(set(old)) != len(old) or not all(old)):
             raise ValueError("Choose an empty tab or one with unique headers starting with RadarID.")
         for n, cell in enumerate(ids[1:], 2):
-            if not cell or not cell[0] or cell[0] in index:
+            # FORMULA reads can return numbers for manually imported IDs.
+            # Match the text keys used by CSV imports and GIS enrichment.
+            rid = str(cell[0]) if cell and type(cell[0]) in (str, int) else ""
+            if not rid.strip() or rid in index:
                 raise ValueError("Destination has missing or duplicate RadarIDs.")
-            index[cell[0]] = n
+            index[rid] = n
         last = max(1, len(ids))
 
     added = [key for key in headers if key not in old]
     columns = old + added
     positions = [columns.index(key) for key in headers]
     inserts = len(rows.keys() - index.keys())
+    if update_only and (props is None or inserts):
+        raise ValueError("Sheet rows changed during enrichment. Retry on a stable tab.")
     # The header and ID reads do not see notes underneath empty headers or
     # data beyond the last ID. Check only the rectangles about to be claimed.
     if props is not None:
@@ -213,7 +221,7 @@ def sync(call, title, headers, rows, *, check=False):
             # Sheets skips JSON nulls. Keep user columns and previously known values.
             values = [None] * width
             for pos, value in zip(positions, row, strict=True):
-                if value:
+                if value or update_only:
                     values[pos] = value
             yield {"range": f"{tab}A{number}", "values": [values]}
 
@@ -247,7 +255,7 @@ def sheet_credentials(settings):
         return Credentials.from_service_account_info(info, scopes=[SCOPE])
     except (GoogleAuthError, ValueError, OSError, TypeError, KeyError):
         if settings.google_sheets_auth == "oauth":
-            raise ValueError("Sign in first with ./radar sheets-login CLIENT_JSON.") from None
+            raise ValueError("Sign in first with ./pipeline sheets login CLIENT_JSON.") from None
         raise ValueError("Check GOOGLE_APPLICATION_CREDENTIALS for service account access.") from None
 
 
@@ -259,7 +267,7 @@ def save_destination(sheet_id):
     line = "GOOGLE_SPREADSHEET_ID=" + sheet_id
     updated, count = re.subn(r"(?m)^[ \t]*(?:export[ \t]+)?GOOGLE_SPREADSHEET_ID[ \t]*=.*$", line, original)
     if not count:
-        updated = original + ("" if original.endswith("\n") else "\n") + line + "\n"
+        updated = original + ("" if not original or original.endswith("\n") else "\n") + line + "\n"
     save_private(path, updated)
 
 
@@ -280,18 +288,8 @@ def send_rows(headers, rows, *, source, apply, create=None, tab=None, check=Fals
         result["tab"] = tab
     if check and (create or apply):
         raise ValueError("A read-only check cannot create or update a spreadsheet.")
-    try:
-        settings = SheetSettings()
-    except ValidationError:
-        raise ValueError("Check GOOGLE_SPREADSHEET_ID, GOOGLE_SHEET_TAB and GOOGLE_SHEETS_AUTH in .env.") from None
-    title = tab or settings.google_sheet_tab
-    if not title.strip() or any(ch in title for ch in "[]:*?/\\"):
-        raise ValueError("Invalid Google Sheets tab name.")
+    settings, title = destination(tab, create)
     sheet_id = settings.google_spreadsheet_id
-    if create and (sheet_id or "GOOGLE_SPREADSHEET_ID" in os.environ):
-        raise ValueError("Destination already configured or overridden in the shell. Retry without --create.")
-    if not create and not sheet_id:
-        raise ValueError("Set GOOGLE_SPREADSHEET_ID or use --create TITLE.")
     if not apply and not check and not preflight:
         return result
     credentials = sheet_credentials(settings)
@@ -303,13 +301,64 @@ def send_rows(headers, rows, *, source, apply, create=None, tab=None, check=Fals
             except (GoogleAuthError, RequestException):
                 raise ValueError("Google authorization failed before purchase. Check your login.") from None
         return result
+    with sheet_session(credentials) as request:
+        if create:
+            created = request("POST", "", json={
+                "properties": {"title": create},
+                "sheets": [{"properties": {"title": title, "gridProperties": {
+                    "rowCount": max(100, len(rows) + 1), "columnCount": len(headers) or 26, "frozenRowCount": 1
+                }}}],
+            })
+            sheet_id = created.get("spreadsheetId")
+            if not isinstance(sheet_id, str):
+                raise ValueError("Missing spreadsheet ID in response. Check Drive before retrying.")
+            try:
+                save_destination(sheet_id)
+            except OSError:
+                raise ValueError(f"Created https://docs.google.com/spreadsheets/d/{sheet_id}/edit but could not save its ID. Set GOOGLE_SPREADSHEET_ID before syncing.") from None
+        def call(method, suffix, **kwargs):
+            return request(method, "/" + sheet_id + suffix, **kwargs)
+
+        result["url"] = f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
+        if create and not headers:
+            return result | {"tab": title}
+        try:
+            return result | sync(call, title, headers, rows, check=check)
+        except (KeyError, TypeError, IndexError):
+            raise ValueError("Unexpected Sheets response. Inspect the destination before retrying.") from None
+        except ValueError as exc:
+            if create:
+                raise ValueError(f"Created {result['url']} and saved its ID. Retry without --create. {exc}") from None
+            raise
+
+
+def destination(tab, create=None):
+    try:
+        settings = SheetSettings()
+    except ValidationError:
+        raise ValueError("Check GOOGLE_SPREADSHEET_ID, GOOGLE_SHEET_TAB and GOOGLE_SHEETS_AUTH in .env.") from None
+    title = tab or settings.google_sheet_tab
+    if tab is not None and not tab.strip():
+        raise ValueError("Provide a tab name.")
+    if len(title) > 100 or not title.strip() or any(ch in title for ch in "[]:*?/\\"):
+        raise ValueError("Invalid Google Sheets tab name.")
+    sheet_id = settings.google_spreadsheet_id
+    if create and (sheet_id or "GOOGLE_SPREADSHEET_ID" in os.environ):
+        raise ValueError("Destination already configured or overridden in the shell. Retry without --create.")
+    if not create and not sheet_id:
+        raise ValueError("Set GOOGLE_SPREADSHEET_ID or run ./pipeline sheets create TITLE.")
+    return settings, title
+
+
+@contextmanager
+def sheet_session(credentials):
     base = "https://sheets.googleapis.com/v4/spreadsheets"
     with AuthorizedSession(credentials) as session:
         def call(method, suffix, **kwargs):
             try:
                 response = session.request(method, base + suffix, timeout=60, allow_redirects=False, **kwargs)
             except GoogleAuthError:
-                raise ValueError("Google authorization expired or failed. For OAuth, run ./radar sheets-login CLIENT_JSON again.") from None
+                raise ValueError("Google authorization expired or failed. For OAuth, run ./pipeline sheets login CLIENT_JSON again.") from None
             except RequestException:
                 raise ValueError("Google authentication or connection failed. Check the tab before retrying.") from None
             if not response.ok or response.is_redirect:
@@ -322,27 +371,16 @@ def send_rows(headers, rows, *, source, apply, create=None, tab=None, check=Fals
                 raise ValueError("Unexpected response from Google Sheets.")
             return payload
 
-        if create:
-            created = call("POST", "", json={
-                "properties": {"title": create},
-                "sheets": [{"properties": {"title": title, "gridProperties": {
-                    "rowCount": max(100, len(rows) + 1), "columnCount": len(headers), "frozenRowCount": 1
-                }}}],
-            })
-            sheet_id = created.get("spreadsheetId")
-            if not isinstance(sheet_id, str):
-                raise ValueError("Missing spreadsheet ID in response. Check Drive before retrying.")
-            try:
-                save_destination(sheet_id)
-            except OSError:
-                raise ValueError(f"Created https://docs.google.com/spreadsheets/d/{sheet_id}/edit but could not save its ID. Set GOOGLE_SPREADSHEET_ID before syncing.") from None
-        base += "/" + sheet_id
-        result["url"] = f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit"
+        yield call
+
+
+@contextmanager
+def existing_sheet(tab):
+    settings, title = destination(tab)
+    with sheet_session(sheet_credentials(settings)) as request:
+        def call(method, suffix, **kwargs):
+            return request(method, "/" + settings.google_spreadsheet_id + suffix, **kwargs)
         try:
-            return result | sync(call, title, headers, rows, check=check)
+            yield call, title
         except (KeyError, TypeError, IndexError):
-            raise ValueError("Unexpected Sheets response. Inspect the destination before retrying.") from None
-        except ValueError as exc:
-            if create:
-                raise ValueError(f"Created {result['url']} and saved its ID. Retry without --create. {exc}") from None
-            raise
+            raise ValueError("Unexpected response while reading or updating the sheet.") from None

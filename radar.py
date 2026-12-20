@@ -1,7 +1,6 @@
 """Search PropertyRadar and export a property, search page or saved list."""
 from __future__ import annotations
 
-import argparse
 import csv
 import io
 import json
@@ -257,7 +256,7 @@ def csv_cell(value, key=None):
 def export_search(source: str, all_records: bool) -> Search:
     if all_records:
         if not source.isdecimal() or int(source) <= 0:
-            raise ValueError("--all requires a positive numeric ListID from ./radar lists.")
+            raise ValueError("--all requires a positive numeric ListID from ./pipeline radar lists.")
         return Search(Criteria=[Criterion(name="InList", value=[int(source)])], limit=100)
     if source.isdecimal():
         raise ValueError("For a full list use --all with the ListID. For one property use its RadarID from preview.")
@@ -299,6 +298,12 @@ def archive_batches(client, ids, archive):
 def private_output(path):
     return open(path, "x+", newline="", encoding="utf-8",
                 opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
+def discard_output(stream):
+    """Windows requires closing a new output before removing it."""
+    stream.close()
+    Path(stream.name).unlink(missing_ok=True)
 
 
 def archived_rows(archive, batches=None):
@@ -351,12 +356,12 @@ def detailed_export(client, args, search, ids, stream):
                 metadata["totalResultCount"] = len(ids)
                 for _ in archive_batches(client, ids, archive):
                     validated += 1
-        except Exception:
+        except (Exception, KeyboardInterrupt):
             if validated:
                 render_archive(archive, stream, batches=validated)
                 args.partial = str(args.output)
             if not archive.tell():
-                path.unlink(missing_ok=True)
+                discard_output(archive)
                 del args.archive
             raise
         result = render_archive(archive, stream)
@@ -462,11 +467,7 @@ def run_sheets(args):
     layouts = (CORE_COLUMNS, tuple(PropertyPreview.model_fields))
 
     if args.search.lower().endswith(".csv"):
-        if args.details or args.all or args.output:
-            raise ValueError("An existing CSV is ready to sync. Remove --details, --all and --output-file.")
-        return export_sheet(Path(args.search), not args.dry_run, args.create, tab=args.tab,
-                            check=args.dry_run and args.create is None,
-                            export_headers=layouts)
+        raise ValueError("Use ./pipeline sheets upload FILE.csv for a saved CSV.")
     if args.output and args.output.suffix.lower() != ".csv":
         raise ValueError("--output-file must be a new .csv path.")
     result = run_command(args)
@@ -479,16 +480,13 @@ def run_sheets(args):
 
 
 def run_command(args):
-    if args.command == "sheets-login":
-        from sheets import login
-        return login(args.client_file)
     if args.command == "rebuild":
         with args.archive_file.open(encoding="utf-8") as archive:
             with private_output(args.output) as stream:
                 try:
                     return dict(render_archive(archive, stream), output=str(args.output))
-                except Exception:
-                    args.output.unlink(missing_ok=True)
+                except (Exception, KeyboardInterrupt):
+                    discard_output(stream)
                     raise
     if args.command == "schema":
         return {model.__name__: model.model_json_schema() for model in (Search, Summary, Preview, Page, SavedLists)}
@@ -551,27 +549,20 @@ def run_command(args):
                     row = property_preview(client, rid)
                     writer.writerow(csv_cell(getattr(row, key), key) for key in columns)
                     written += 1
-            except Exception:
+            except (Exception, KeyboardInterrupt):
                 if written:
                     args.partial = str(args.output)
                 elif not hasattr(args, "partial"):
-                    args.output.unlink(missing_ok=True)
+                    discard_output(stream)
                 raise
         return dict(totalResultCount=total, totalCost=0, mode="preview",
                     rows=written, output=str(args.output))
 
 
-def print_json(payload, stream):
-    print(json.dumps(payload, indent=2 if stream.isatty() else None), file=stream)
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+def add_commands(parser):
     commands = parser.add_subparsers(dest="command", required=True)
-    login = commands.add_parser("sheets-login", help="Authorize Google Sheets in your browser without uploading data")
-    login.add_argument("client_file", type=Path, help="Downloaded Google Desktop OAuth client JSON")
-    sheets = commands.add_parser("sheets", allow_abbrev=False, help="Sync PropertyRadar or an existing CSV to Sheets")
-    sheets.add_argument("search", metavar="SOURCE", help="RadarID, ListID with --all, search JSON or existing CSV")
+    sheets = commands.add_parser("sheets", allow_abbrev=False, help="Sync PropertyRadar to Sheets")
+    sheets.add_argument("search", metavar="SOURCE", help="RadarID, ListID with --all, or search JSON")
     sheets.add_argument("--output-file", dest="output", type=Path, help="Optionally save a CSV and, with --details, a raw JSONL archive")
     sheets.add_argument("--all", action="store_true", help="Use the entire saved list")
     sheets.add_argument("--details", action="store_true", help="Request billable details after confirmation")
@@ -598,7 +589,7 @@ def main(argv=None):
             sub.add_argument("--all", action="store_true", help="Export every property in the saved list")
         elif command != "validate":
             sub.add_argument("search", metavar="LIST_ID_OR_FILE",
-                             help="Numeric ListID from ./radar lists or JSON search file")
+                             help="Numeric ListID from ./pipeline radar lists or JSON search file")
         else:
             sub.add_argument("search", help="JSON search file")
         if command == "export":
@@ -607,39 +598,3 @@ def main(argv=None):
                              help="Confirm an export using credits or account balance")
             sub.add_argument("--auto", action="store_true",
                              help="Skip confirmation for a billable --details export")
-    args = parser.parse_args(argv)
-    if args.command in ("export", "sheets") and args.auto and not args.details:
-        parser.error("--auto requires --details")
-    try:
-        print_json(run(args), sys.stdout)
-        return 0
-    except ValidationError as exc:
-        error = exc.errors(include_input=False, include_url=False, include_context=False)
-    except httpx.HTTPStatusError as exc:
-        error = f"PropertyRadar HTTP {exc.response.status_code}"
-    except httpx.HTTPError:
-        error = "PropertyRadar connection failed or timed out."
-    except KeyboardInterrupt:
-        error = "Interrupted. Check any partial output and account usage before retrying."
-    except (ValueError, OSError, csv.Error) as exc:
-        error = str(exc)
-    failure = {"error": error}
-    if hasattr(args, "archive"):
-        failure["rawOutput"] = args.archive
-    if hasattr(args, "partial"):
-        failure["partialOutput"] = args.partial
-    if hasattr(args, "saved_csv"):
-        failure["savedCsv"] = args.saved_csv
-        failure["warning"] = "Retry sheets with the saved CSV and the same tab to avoid another PropertyRadar request."
-    elif getattr(args, "details_requested", False):
-        failure["warning"] = "Check account usage before retrying a purchase."
-        if args.command == "sheets" and not args.output:
-            failure["warning"] = "No local copy was saved. Retrying may spend credits again."
-        elif hasattr(args, "archive"):
-            failure["warning"] += " The raw archive may include a rejected batch. Inspect it before rebuilding."
-    print_json(failure, sys.stderr)
-    return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

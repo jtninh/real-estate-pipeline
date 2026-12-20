@@ -1,3 +1,0 @@
-#!/bin/sh
-set -eu
-exec uv run --quiet --locked --isolated --no-dev python radar.py "$@"

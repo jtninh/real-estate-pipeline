@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
-import radar
+import pipeline
 import sheets
 
 
@@ -11,10 +11,10 @@ def test_dry_run(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "data.csv"
     path.write_text("RadarID,APN\nR1,001\n")
-    assert radar.main(["sheets", str(path), "--create", "Test", "--dry-run"]) == 0
+    assert pipeline.main(["sheets", "upload", str(path), "--create", "Test", "--dry-run"]) == 0
     assert json.loads(capsys.readouterr().out)["dryRun"]
     path.write_text("RadarID,APN\nR1,001\nR1,002\n")
-    assert radar.main(["sheets", str(path)]) == 1
+    assert pipeline.main(["sheets", "upload", str(path)]) == 1
 
 
 def test_create_and_write_raw():
@@ -78,7 +78,7 @@ def test_login_local_only(tmp_path, monkeypatch, capsys):
     creds.to_json.return_value = '{"token":"private-test-token"}'
     callback = Mock(return_value=creds)
     monkeypatch.setattr(sheets.InstalledAppFlow, "run_local_server", callback)
-    assert radar.main(["sheets-login", str(client)]) == 0
+    assert pipeline.main(["sheets", "login", str(client)]) == 0
     assert callback.call_args.kwargs["host"] == "127.0.0.1"
     assert token.stat().st_mode & 0o777 == 0o600
     assert json.loads(capsys.readouterr().out) == {"authorized": True, "uploaded": False}
@@ -87,7 +87,7 @@ def test_login_local_only(tmp_path, monkeypatch, capsys):
 def test_login_invalid_file(tmp_path, capsys):
     path = tmp_path / "wrong.json"
     path.write_text('{"private_key":"testsecret"}')
-    assert radar.main(["sheets-login", str(path)]) == 1
+    assert pipeline.main(["sheets", "login", str(path)]) == 1
     assert "testsecret" not in capsys.readouterr().err
 
 
@@ -97,7 +97,7 @@ def test_no_login_does_not_upload(monkeypatch, tmp_path):
     monkeypatch.setenv("GOOGLE_SHEETS_AUTH", "oauth")
     path = tmp_path / "out.csv"
     path.write_text("RadarID\nR1\n")
-    with pytest.raises(ValueError, match="sheets-login"):
+    with pytest.raises(ValueError, match="sheets login"):
         sheets.export_sheet(path, True)
 
 
@@ -205,5 +205,26 @@ def test_create_dry_run_checks_local_settings(tmp_path, monkeypatch, setting, va
     monkeypatch.setattr(sheets, "sheet_credentials", credentials)
     path = tmp_path / "data.csv"
     path.write_text("RadarID\nA\n")
-    assert radar.main(["sheets", str(path), "--create", "Test", "--dry-run"]) == 1
+    assert pipeline.main(["sheets", "upload", str(path), "--create", "Test", "--dry-run"]) == 1
     credentials.assert_not_called()
+
+
+def test_numeric_destination_ids_match_csv_text():
+    call = existing(["RadarID"], ["RadarID", 123])
+    report = sheets.sync(call, "Properties", ["RadarID"], {"123": ["123"]}, check=True)
+    assert report["wouldUpdate"] == 1 and report["wouldInsert"] == 0
+
+
+@pytest.mark.parametrize("ids", [[123, "123"], ["   "], [True]])
+def test_invalid_destination_ids_block_writes(ids):
+    call = existing(["RadarID"], ["RadarID", *ids])
+    with pytest.raises(ValueError, match="RadarIDs"):
+        sheets.sync(call, "Properties", ["RadarID"], {"123": ["123"]})
+    assert all(req.args[0] == "GET" for req in call.call_args_list)
+
+
+def test_missing_lock_support(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    with pytest.raises(ValueError, match="WSL"), sheets.sync_lock():
+        pytest.fail("Writer ran without locking")
